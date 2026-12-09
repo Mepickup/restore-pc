@@ -111,7 +111,7 @@ text-align:center;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.35)}
     <details id="stopBox" hidden><summary>Stops in order</summary><ol id="stops"></ol></details>
   </div>
   <p class="note">Postcodes: postcodes.io. Roads: OSRM. Map: © OpenStreetMap contributors. Boundaries: Office for National Statistics (Open Government Licence).
-  Your file stays on this device; only postcodes are sent for look-up.</p>
+  Your file stays on this device; only postcodes are sent for look-up. Version 3.</p>
 </div>
 <div id="map"></div>
 
@@ -504,12 +504,12 @@ async function roadLegs(coords, fallback, travel) {
 
 // ------------------------------------------------------------ boundaries (ONS)
 const ONS = 'https://services1.arcgis.com/ESMARspQHYMw9BZ9/arcgis/rest/services/';
-const WARD_URL = ONS + 'Wards_December_2024_Boundaries_UK_BGC/FeatureServer/0/query';
-const PCON_URL = ONS + 'Westminster_Parliamentary_Constituencies_July_2024_Boundaries_UK_BGC/FeatureServer/0/query';
-const sqlText = t => "'" + String(t).replace(/'/g, "''") + "'";
+// newest ward boundaries first; a service that does not exist just finds nothing
+const WARD_SERVICES = ['Wards_December_2025_Boundaries_UK_BGC', 'Wards_December_2024_Boundaries_UK_BGC'];
+const PCON_SERVICE = 'Westminster_Parliamentary_Constituencies_July_2024_Boundaries_UK_BGC';
 
-async function onsRings(url, where) {
-  const gj = await getJson(url + '?where=' + encodeURIComponent(where) +
+async function onsRings(service, query) {
+  const gj = await getJson(ONS + service + '/FeatureServer/0/query?' + query +
                            '&outFields=*&outSR=4326&f=geojson', null, 2);
   const rings = [];
   const poly = p => { if (p && p[0]) rings.push(p[0].map(c => [c[1], c[0]])); };
@@ -524,21 +524,29 @@ async function onsRings(url, where) {
   geom(gj);
   return rings;
 }
+const atPoint = (lat, lng) => 'geometry=' + encodeURIComponent(lng.toFixed(6) + ',' + lat.toFixed(6)) +
+  '&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects';
 
-// the ward of a postcode: by its code, or by name within its council if the
-// code is from a newer set of wards than the boundary file
-async function loadWardRings(p) {
-  if (!p) return [];
-  const key = 'bnd.ward.' + (p.wardCode || p.ward);
+// the ward containing the middle-most of the ward's postcodes
+async function loadWardRings(wardName, pcs) {
+  const key = 'bnd.ward2.' + wardName + '.' + ((points[pcs[0]] || {}).lad || '');
   const saved = store.get(key, null);
   if (saved) return saved;
-  try {
-    let rings = p.wardCode ? await onsRings(WARD_URL, 'WD24CD=' + sqlText(p.wardCode)) : [];
-    if (!rings.length && p.ward && p.lad)
-      rings = await onsRings(WARD_URL, 'WD24NM=' + sqlText(p.ward) + ' AND LAD24CD=' + sqlText(p.lad));
-    if (rings.length) store.set(key, rings);
-    return rings;
-  } catch (e) { return []; }
+  let lat = 0, lng = 0;
+  pcs.forEach(pc => { lat += points[pc].lat; lng += points[pc].lng; });
+  lat /= pcs.length; lng /= pcs.length;
+  let mid = pcs[0], bestD = Infinity;
+  pcs.forEach(pc => {
+    const d = (points[pc].lat - lat) ** 2 + (points[pc].lng - lng) ** 2;
+    if (d < bestD) { bestD = d; mid = pc; }
+  });
+  for (const svc of WARD_SERVICES) {
+    try {
+      const rings = await onsRings(svc, atPoint(points[mid].lat, points[mid].lng));
+      if (rings.length) { store.set(key, rings); return rings; }
+    } catch (e) {}
+  }
+  return [];
 }
 
 async function loadConstituencyRings(code) {
@@ -547,7 +555,7 @@ async function loadConstituencyRings(code) {
   const saved = store.get(key, null);
   if (saved) return saved;
   try {
-    const rings = await onsRings(PCON_URL, 'PCON24CD=' + sqlText(code));
+    const rings = await onsRings(PCON_SERVICE, 'where=' + encodeURIComponent("PCON24CD='" + code.replace(/'/g, "''") + "'"));
     if (rings.length) store.set(key, rings);
     return rings;
   } catch (e) { return []; }
@@ -607,18 +615,24 @@ async function createRoute() {
                            count: i < stops.length ? stops[i].count : 0 });
     });
     say('Getting the boundary…');
-    if (ward) wardRings = await loadWardRings(points[pcs[0]]);
-    else {
-      // every constituency the points fall in (usually just one)
+    let boundaryNote = '';
+    if (ward) {
+      wardRings = await loadWardRings(ward, pcs);
+      if (!wardRings.length) boundaryNote = ' The ward boundary could not be found.';
+    } else {
+      // the constituency most of the points are in
       const pc = {};
       pcs.forEach(x => { const c = points[x].pcon; if (c) pc[c] = (pc[c] || 0) + 1; });
-      const codes = Object.keys(pc).sort((a, b) => pc[b] - pc[a]).slice(0, 4);
-      wardRings = [];
-      for (const c of codes) wardRings = wardRings.concat(await loadConstituencyRings(c));
-      if (codes.length === 1) {
-        const nm = (points[pcs.find(x => points[x].pcon === codes[0])] || {}).pconName;
+      const main = Object.keys(pc).sort((a, b) => pc[b] - pc[a])[0];
+      wardRings = main ? await loadConstituencyRings(main) : [];
+      if (main) {
+        const nm = (points[pcs.find(x => points[x].pcon === main)] || {}).pconName;
         if (nm) label = nm;
+        const outside = pcs.length - pc[main];
+        if (outside) boundaryNote = ' ' + outside + (outside === 1 ? ' stop is' : ' stops are') +
+          ' outside ' + (nm || 'the constituency') + '.';
       }
+      if (!wardRings.length) boundaryNote += ' The constituency boundary could not be found.';
     }
     route = { start: { pc: start, lat: sp.lat, lng: sp.lng }, stops, legs: lg.legs, travel, label, ward, roundTrip,
               miles: metres / 1609.34, minutes: secs / 60, estimated: t.failed + lg.failed,
@@ -626,11 +640,11 @@ async function createRoute() {
               { day: 'numeric', month: 'long', year: 'numeric' }) };
     store.set('route', route); store.set('wardRings', wardRings);
     drawRoute();
-    let note = '';
+    let note = boundaryNote;
     if (missing) note += ' ' + missing + (missing === 1 ? ' postcode' : ' postcodes') + ' in the file could not be found.';
     if (route.estimated) note += ' Warning: ' + route.estimated + ' of ' + route.requests +
       ' routing requests failed, so some distances are straight-line estimates.';
-    say('Route ready.' + note, !!route.estimated);
+    say('Route ready.' + note, !!route.estimated || /could not be found/.test(note));
   } catch (e) {
     say('Could not make the route: ' + e.message + '.', true);
   }
