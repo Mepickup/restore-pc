@@ -88,10 +88,14 @@ text-align:center;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.35)}
   </div>
 
   <div class="step">
-    <h2>4. Travel</h2>
+    <h2>4. Travel and finish</h2>
     <div class="seg">
       <label><input type="radio" name="travel" value="drive" checked>Drive</label>
       <label><input type="radio" name="travel" value="walk">Walk</label>
+    </div>
+    <div class="seg" style="margin-top:8px">
+      <label><input type="radio" name="finish" value="start" checked>Back to start</label>
+      <label><input type="radio" name="finish" value="last">Finish at last stop</label>
     </div>
   </div>
 
@@ -100,13 +104,13 @@ text-align:center;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.35)}
     <div id="msg"></div>
     <div id="summary"></div>
     <div class="row" style="margin-top:8px">
-      <button id="btnPdf" disabled>Save PDF</button>
-      <button id="btnGpx" disabled>Save satnav file</button>
+      <button id="btnPdf" disabled>Make PDF</button>
+      <button id="btnGpx" disabled>Satnav file</button>
       <button id="btnClear" disabled>Clear</button>
     </div>
     <details id="stopBox" hidden><summary>Stops in order</summary><ol id="stops"></ol></details>
   </div>
-  <p class="note">Postcodes: postcodes.io. Roads: OSRM. Map: © OpenStreetMap contributors. Ward boundaries: MapIt.
+  <p class="note">Postcodes: postcodes.io. Roads: OSRM. Map: © OpenStreetMap contributors. Boundaries: Office for National Statistics (Open Government Licence).
   Your file stays on this device; only postcodes are sent for look-up.</p>
 </div>
 <div id="map"></div>
@@ -135,8 +139,8 @@ let order = [];         // postcodes in file order
 let missing = 0;
 let route = null;       // the last route made
 let busy = false;
-let wardRings = [];     // [[lat, lng]...] outer rings of the route's ward
-const cache = store.get('postcodes', {});
+let wardRings = [];     // [[lat, lng]...] outer rings of the route's ward or constituency
+const cache = store.get('postcodes2', {});
 
 // ------------------------------------------------------------ messages
 function say(text, bad) {
@@ -278,10 +282,12 @@ async function lookup(pcs) {
       const p = x && x.result;
       if (p && p.latitude != null)
         cache[chunk[k]] = { lat: p.latitude, lng: p.longitude, ward: p.admin_ward || '',
-                            wardCode: (p.codes && p.codes.admin_ward) || '' };
+          wardCode: (p.codes && p.codes.admin_ward) || '', lad: (p.codes && p.codes.admin_district) || '',
+          pcon: (p.codes && (p.codes.parliamentary_constituency_2024 || p.codes.parliamentary_constituency)) || '',
+          pconName: p.parliamentary_constituency_2024 || p.parliamentary_constituency || '' };
     });
   }
-  store.set('postcodes', cache);
+  store.set('postcodes2', cache);
   const out = {};
   pcs.forEach(pc => { if (cache[pc]) out[pc] = cache[pc]; });
   return out;
@@ -339,31 +345,125 @@ async function roadTable(coords, travel) {
   return { secs, dist, failed, requests: groups.length };
 }
 
-// round trip from point 0: nearest neighbour, then 2-opt
-function bestOrder(cost, ms) {
-  const n = cost.length, ord = [0], left = new Set();
-  for (let i = 1; i < n; i++) left.add(i);
+// The visiting order. Point 0 is the start. roundTrip false: the route ends
+// at the last stop (a dummy end point, free to reach, that leads only back to
+// the start). Costs are one-way road times, so A to B can differ from B to A.
+// Method: nearest neighbour, then 2-opt and Or-opt (move 1 to 3 stops
+// elsewhere) until nothing helps, then repeated shake-ups (double bridge)
+// for the time allowed, keeping the best order found.
+async function bestOrder(cost, roundTrip, ms) {
+  let c = cost, n = cost.length;
+  const BIG = 1e9;
+  if (!roundTrip) {
+    c = cost.map((row, i) => row.concat([i === 0 ? BIG : 0]));
+    const last = [];
+    for (let j = 0; j < n; j++) last.push(j === 0 ? 0 : BIG);
+    last.push(0);
+    c.push(last);
+    n++;
+  }
+  if (n <= 3) return roundTrip ? [...Array(n).keys()] : [...Array(n - 1).keys()];
+  const fixedEnd = roundTrip ? n : n - 1;          // positions 1..fixedEnd-1 can move
+  const tourCost = o => { let t = 0; for (let i = 0; i < n; i++) t += c[o[i]][o[(i + 1) % n]]; return t; };
+
+  // nearest neighbour (the dummy end point goes last)
+  let ord = [0];
+  const left = new Set();
+  for (let i = 1; i < fixedEnd; i++) left.add(i);
   while (left.size) {
     const last = ord[ord.length - 1];
     let best = -1;
-    left.forEach(j => { if (best < 0 || cost[last][j] < cost[last][best]) best = j; });
+    left.forEach(j => { if (best < 0 || c[last][j] < c[last][best]) best = j; });
     ord.push(best); left.delete(best);
   }
-  const deadline = Date.now() + ms;
-  let improved = n > 3;
-  while (improved && Date.now() < deadline) {
-    improved = false;
-    for (let p = 1; p < n - 1; p++)
-      for (let q = p + 1; q < n; q++) {
-        const a = ord[p - 1], b = ord[p], c = ord[q], d = ord[(q + 1) % n];
-        if (cost[a][c] + cost[b][d] < cost[a][b] + cost[c][d] - 1e-9) {
-          const mid = ord.slice(p, q + 1).reverse();
-          for (let r = 0; r < mid.length; r++) ord[p + r] = mid[r];
-          improved = true;
+  if (!roundTrip) ord.push(n - 1);
+
+  function twoOpt(o) {
+    // reverse o[p..q]; exact one-way costs using running sums along the tour
+    let any = false, again = true;
+    while (again) {
+      again = false;
+      const F = [0], B = [0];
+      for (let i = 0; i < n - 1; i++) { F.push(F[i] + c[o[i]][o[i + 1]]); B.push(B[i] + c[o[i + 1]][o[i]]); }
+      outer:
+      for (let p = 1; p < fixedEnd - 1; p++)
+        for (let q = p + 1; q < fixedEnd; q++) {
+          const a = o[p - 1], b = o[p], e = o[q], d = o[(q + 1) % n];
+          const before = c[a][b] + (F[q] - F[p]) + c[e][d];
+          const after = c[a][e] + (B[q] - B[p]) + c[b][d];
+          if (after < before - 1e-6) {
+            const mid = o.slice(p, q + 1).reverse();
+            for (let r = 0; r < mid.length; r++) o[p + r] = mid[r];
+            any = again = true;
+            break outer;
+          }
         }
-      }
+    }
+    return any;
   }
-  return ord;
+
+  function orOpt(o) {
+    let any = false, again = true;
+    while (again) {
+      again = false;
+      outer:
+      for (let len = 1; len <= 3; len++)
+        for (let i = 1; i + len <= fixedEnd; i++) {
+          const s0 = o[i], sL = o[i + len - 1], prev = o[i - 1], next = o[(i + len) % n];
+          let inF = 0, inB = 0;
+          for (let k = i; k < i + len - 1; k++) { inF += c[o[k]][o[k + 1]]; inB += c[o[k + 1]][o[k]]; }
+          const gain = c[prev][s0] + c[sL][next] - c[prev][next];
+          for (let j = 0; j < n; j++) {
+            if (j >= i - 1 && j <= i + len - 1) continue;      // edge touches the segment
+            const u = o[j], v = o[(j + 1) % n];
+            const fwd = c[u][s0] + c[sL][v] - c[u][v];
+            const rev = c[u][sL] + c[s0][v] - c[u][v] + inB - inF;
+            const bestAdd = Math.min(fwd, rev);
+            if (bestAdd < gain - 1e-6) {
+              const seg = o.slice(i, i + len);
+              if (rev < fwd) seg.reverse();
+              const rest = o.slice(0, i).concat(o.slice(i + len));
+              const at = rest.indexOf(u) + 1;
+              const out = rest.slice(0, at).concat(seg, rest.slice(at));
+              for (let r = 0; r < n; r++) o[r] = out[r];
+              any = again = true;
+              break outer;
+            }
+          }
+        }
+    }
+    return any;
+  }
+
+  function polish(o) {
+    let more = true;
+    while (more) { more = false; if (twoOpt(o)) more = true; if (orOpt(o)) more = true; }
+    return o;
+  }
+
+  polish(ord);
+  let best = ord.slice(), bestCost = tourCost(best);
+  const deadline = Date.now() + ms;
+  const m = fixedEnd - 1;                           // movable stops
+  let rounds = 0;
+  while (m >= 8 && Date.now() < deadline) {
+    // double bridge on the best order: cut into four pieces, swap the middle two
+    const cuts = [];
+    while (cuts.length < 3) {
+      const x = 2 + Math.floor(Math.random() * (m - 1));
+      if (!cuts.includes(x)) cuts.push(x);
+    }
+    cuts.sort((x, y) => x - y);
+    const o = best.slice();
+    const A = o.slice(1, cuts[0]), Bp = o.slice(cuts[0], cuts[1]), Cp = o.slice(cuts[1], cuts[2]),
+          D = o.slice(cuts[2], fixedEnd);
+    const shaken = [0].concat(A, Cp, Bp, D, o.slice(fixedEnd));
+    polish(shaken);
+    const sc = tourCost(shaken);
+    if (sc < bestCost - 1e-6) { best = shaken; bestCost = sc; }
+    if (++rounds % 5 === 0) await sleep(0);         // let the page update
+  }
+  return roundTrip ? best : best.slice(0, n - 1);
 }
 
 // road shape, distance and time of each leg, 60 legs per request
@@ -402,26 +502,53 @@ async function roadLegs(coords, fallback, travel) {
   return { legs, failed, requests: total };
 }
 
-// ------------------------------------------------------------ ward boundary (MapIt)
-async function loadWardRings(code) {
-  if (!code) return [];
-  const saved = store.get('ward.' + code, null);
+// ------------------------------------------------------------ boundaries (ONS)
+const ONS = 'https://services1.arcgis.com/ESMARspQHYMw9BZ9/arcgis/rest/services/';
+const WARD_URL = ONS + 'Wards_December_2024_Boundaries_UK_BGC/FeatureServer/0/query';
+const PCON_URL = ONS + 'Westminster_Parliamentary_Constituencies_July_2024_Boundaries_UK_BGC/FeatureServer/0/query';
+const sqlText = t => "'" + String(t).replace(/'/g, "''") + "'";
+
+async function onsRings(url, where) {
+  const gj = await getJson(url + '?where=' + encodeURIComponent(where) +
+                           '&outFields=*&outSR=4326&f=geojson', null, 2);
+  const rings = [];
+  const poly = p => { if (p && p[0]) rings.push(p[0].map(c => [c[1], c[0]])); };
+  const geom = g => {
+    if (!g) return;
+    if (g.type === 'Polygon') poly(g.coordinates);
+    else if (g.type === 'MultiPolygon') g.coordinates.forEach(poly);
+    else if (g.type === 'GeometryCollection') (g.geometries || []).forEach(geom);
+    else if (g.type === 'Feature') geom(g.geometry);
+    else if (g.type === 'FeatureCollection') (g.features || []).forEach(geom);
+  };
+  geom(gj);
+  return rings;
+}
+
+// the ward of a postcode: by its code, or by name within its council if the
+// code is from a newer set of wards than the boundary file
+async function loadWardRings(p) {
+  if (!p) return [];
+  const key = 'bnd.ward.' + (p.wardCode || p.ward);
+  const saved = store.get(key, null);
   if (saved) return saved;
   try {
-    const area = await getJson('https://mapit.mysociety.org/code/gss/' + code, null, 2);
-    const gj = await getJson('https://mapit.mysociety.org/area/' + area.id + '.geojson', null, 2);
-    const rings = [];
-    const poly = p => { if (p && p[0]) rings.push(p[0].map(c => [c[1], c[0]])); };
-    const geom = g => {
-      if (!g) return;
-      if (g.type === 'Polygon') poly(g.coordinates);
-      else if (g.type === 'MultiPolygon') g.coordinates.forEach(poly);
-      else if (g.type === 'GeometryCollection') (g.geometries || []).forEach(geom);
-      else if (g.type === 'Feature') geom(g.geometry);
-      else if (g.type === 'FeatureCollection') (g.features || []).forEach(geom);
-    };
-    geom(gj);
-    store.set('ward.' + code, rings);
+    let rings = p.wardCode ? await onsRings(WARD_URL, 'WD24CD=' + sqlText(p.wardCode)) : [];
+    if (!rings.length && p.ward && p.lad)
+      rings = await onsRings(WARD_URL, 'WD24NM=' + sqlText(p.ward) + ' AND LAD24CD=' + sqlText(p.lad));
+    if (rings.length) store.set(key, rings);
+    return rings;
+  } catch (e) { return []; }
+}
+
+async function loadConstituencyRings(code) {
+  if (!code) return [];
+  const key = 'bnd.pcon.' + code;
+  const saved = store.get(key, null);
+  if (saved) return saved;
+  try {
+    const rings = await onsRings(PCON_URL, 'PCON24CD=' + sqlText(code));
+    if (rings.length) store.set(key, rings);
     return rings;
   } catch (e) { return []; }
 }
@@ -460,29 +587,40 @@ async function createRoute() {
     const t = await roadTable(coords, travel);
     say('Choosing the best order for ' + pcs.length + ' stops…');
     await sleep(50);
-    const ord = bestOrder(t.secs, 20000);
+    const roundTrip = document.querySelector('input[name=finish]:checked').value === 'start';
+    store.set('finish', roundTrip ? 'start' : 'last');
+    const ord = await bestOrder(t.secs, roundTrip, Math.min(15000, 3000 + pcs.length * 40));
     const stops = [];
     for (let k = 1; k < ord.length; k++) {
       const i = ord[k];
       stops.push({ n: k, pc: names[i], lat: coords[i][0], lng: coords[i][1], count: counts[names[i]] || 1 });
     }
-    const ring = ord.concat([0]);
+    const ring = roundTrip ? ord.concat([0]) : ord.slice();
     const lg = await roadLegs(ring.map(i => coords[i].slice()),
       k => [t.dist[ring[k]][ring[k + 1]], t.secs[ring[k]][ring[k + 1]]], travel);
-    const labels = ['S'].concat(stops.map(s => String(s.n)), ['S']);
-    const pcsRing = [start].concat(stops.map(s => s.pc), [start]);
+    const labels = ['S'].concat(stops.map(s => String(s.n)), roundTrip ? ['S'] : []);
+    const pcsRing = [start].concat(stops.map(s => s.pc), roundTrip ? [start] : []);
     let metres = 0, secs = 0;
     lg.legs.forEach((leg, i) => {
       metres += leg.metres; secs += leg.secs;
       Object.assign(leg, { from: labels[i], to: labels[i + 1], fromPc: pcsRing[i], toPc: pcsRing[i + 1],
                            count: i < stops.length ? stops[i].count : 0 });
     });
-    if (ward) {
-      say('Getting the ward boundary…');
-      const code = (points[pcs[0]] || {}).wardCode;
-      wardRings = await loadWardRings(code);
-    } else wardRings = [];
-    route = { start: { pc: start, lat: sp.lat, lng: sp.lng }, stops, legs: lg.legs, travel, label, ward,
+    say('Getting the boundary…');
+    if (ward) wardRings = await loadWardRings(points[pcs[0]]);
+    else {
+      // every constituency the points fall in (usually just one)
+      const pc = {};
+      pcs.forEach(x => { const c = points[x].pcon; if (c) pc[c] = (pc[c] || 0) + 1; });
+      const codes = Object.keys(pc).sort((a, b) => pc[b] - pc[a]).slice(0, 4);
+      wardRings = [];
+      for (const c of codes) wardRings = wardRings.concat(await loadConstituencyRings(c));
+      if (codes.length === 1) {
+        const nm = (points[pcs.find(x => points[x].pcon === codes[0])] || {}).pconName;
+        if (nm) label = nm;
+      }
+    }
+    route = { start: { pc: start, lat: sp.lat, lng: sp.lng }, stops, legs: lg.legs, travel, label, ward, roundTrip,
               miles: metres / 1609.34, minutes: secs / 60, estimated: t.failed + lg.failed,
               requests: t.requests + lg.requests, made: new Date().toLocaleDateString('en-GB',
               { day: 'numeric', month: 'long', year: 'numeric' }) };
@@ -500,6 +638,7 @@ async function createRoute() {
 }
 
 function drawRoute() {
+  pdfReady = null; $('btnPdf').textContent = 'Make PDF';
   if (routeLayer) map.removeLayer(routeLayer);
   if (wardLayer) { map.removeLayer(wardLayer); wardLayer = null; }
   if (pointLayer) { map.removeLayer(pointLayer); pointLayer = null; $('btnPoints').textContent = 'Show points'; }
@@ -510,7 +649,7 @@ function drawRoute() {
   route.legs.forEach(l => l.line.forEach(p => line.push(p)));
   L.polyline(line, { color: '#1e6fff', weight: 4, opacity: .85 }).addTo(routeLayer);
   L.marker([route.start.lat, route.start.lng], { icon: pinIcon('S', true) })
-    .bindTooltip('Start and finish: ' + route.start.pc).addTo(routeLayer);
+    .bindTooltip((route.roundTrip === false ? 'Start: ' : 'Start and finish: ') + route.start.pc).addTo(routeLayer);
   route.stops.forEach(s => L.marker([s.lat, s.lng], { icon: pinIcon(s.n) })
     .bindTooltip(s.n + '. ' + s.pc + (s.count > 1 ? ' (' + s.count + ')' : '')).addTo(routeLayer));
   map.fitBounds(L.latLngBounds(line.length ? line : [[route.start.lat, route.start.lng]]), { padding: [30, 30] });
@@ -519,7 +658,8 @@ function drawRoute() {
   b.textContent = route.label;
   $('summary').append(b, document.createElement('br'),
     route.stops.length + ' stops · ' + route.miles.toFixed(1) + ' miles · about ' +
-    Math.round(route.minutes) + ' minutes ' + SERVICES[route.travel].word + ' · round trip from ' + route.start.pc);
+    Math.round(route.minutes) + ' minutes ' + SERVICES[route.travel].word + (route.roundTrip === false ? ' · from ' + route.start.pc + ', finishing at ' +
+      route.stops[route.stops.length - 1].pc : ' · round trip from ' + route.start.pc));
   const ol = $('stops');
   ol.innerHTML = '';
   route.stops.forEach(s => {
@@ -536,7 +676,7 @@ function clearAll() {
   if (wardLayer) { map.removeLayer(wardLayer); wardLayer = null; }
   if (pointLayer) { map.removeLayer(pointLayer); pointLayer = null; }
   $('btnPoints').textContent = 'Show points';
-  route = null; wardRings = [];
+  route = null; wardRings = []; pdfReady = null; $('btnPdf').textContent = 'Make PDF';
   store.set('route', null);
   $('summary').textContent = '';
   $('stopBox').hidden = true;
@@ -572,6 +712,23 @@ function saveBlob(blob, name) {
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
 }
+// iPad/iPhone: open the share sheet (Save to Files, satnav apps, AirDrop...);
+// elsewhere: an ordinary download. Must run straight from a tap.
+async function shareOrSave(blob, name, type) {
+  try {
+    const file = new File([blob], name, { type: type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file] });
+      return 'shared';
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') return 'cancelled';
+  }
+  saveBlob(blob, name);
+  return 'saved';
+}
+let pdfReady = null;      // {blob, name} once a PDF has been made
+
 const xml = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 function saveGpx() {
@@ -587,12 +744,15 @@ function saveGpx() {
   const rpt = (p, name) => '<rtept lat="' + p.lat.toFixed(6) + '" lon="' + p.lng.toFixed(6) + '"><name>' + xml(name) + '</name></rtept>';
   out.push(rpt(route.start, 'Start ' + route.start.pc));
   route.stops.forEach(s => out.push(rpt(s, s.n + ' ' + s.pc)));
-  out.push(rpt(route.start, 'Finish ' + route.start.pc), '</rte>');
+  if (route.roundTrip !== false) out.push(rpt(route.start, 'Finish ' + route.start.pc));
+  out.push('</rte>');
   out.push('<trk><name>' + xml(route.label) + ' (roads)</name><trkseg>');
   route.legs.forEach(l => l.line.forEach(p => out.push('<trkpt lat="' + p[0].toFixed(6) + '" lon="' + p[1].toFixed(6) + '"/>')));
   out.push('</trkseg></trk></gpx>');
-  saveBlob(new Blob([out.join('\n')], { type: 'application/gpx+xml' }), fileName('gpx'));
-  say('Satnav file saved: ' + fileName('gpx') + '. Find it in the Files app (Downloads), then share it to your satnav app.');
+  shareOrSave(new Blob([out.join('\n')], { type: 'application/gpx+xml' }), fileName('gpx'), 'application/gpx+xml')
+    .then(r => say(r === 'cancelled' ? 'Satnav file not saved.' :
+      r === 'shared' ? 'Satnav file ready: ' + fileName('gpx') + '. Choose Save to Files, or your satnav app.' :
+      'Satnav file saved: ' + fileName('gpx') + ' (Files app, Downloads).'));
 }
 
 // --- map pictures for the PDF: OpenStreetMap tiles drawn on a canvas
@@ -666,6 +826,14 @@ function canvasPin(g, xy, label, start, r) {
 
 async function savePdf() {
   if (!route || busy) return;
+  if (pdfReady) {                       // second tap: hand the finished PDF over
+    const p = pdfReady;
+    const r = await shareOrSave(p.blob, p.name, 'application/pdf');
+    if (r !== 'cancelled') { pdfReady = null; $('btnPdf').textContent = 'Make PDF'; }
+    say(r === 'cancelled' ? 'PDF not saved yet: tap Save PDF to Files again.' :
+        r === 'shared' ? 'PDF handed over: ' + p.name + '.' : 'PDF saved: ' + p.name + ' (Files app, Downloads).');
+    return;
+  }
   if (!window.jspdf) { say('The PDF maker did not load. Check the internet connection and reload the page.', true); return; }
   setBusy(true);
   try {
@@ -688,9 +856,10 @@ async function savePdf() {
     pdf.setFont('helvetica', 'bold'); pdf.setFontSize(17);
     pdf.text('Route: ' + route.label, M, M + 14);
     pdf.setFont('helvetica', 'normal'); pdf.setFontSize(10);
-    pdf.text('Start and finish: ' + route.start.pc + '   |   ' + route.stops.length + ' stops   |   ' +
-      route.miles.toFixed(1) + ' miles   |   about ' + Math.round(route.minutes) + ' minutes ' + travelWord +
-      '   |   ' + route.made, M, M + 32);
+    pdf.text((route.roundTrip === false ? 'Start: ' + route.start.pc + '   |   finish: ' +
+      route.stops[route.stops.length - 1].pc : 'Start and finish: ' + route.start.pc) + '   |   ' +
+      route.stops.length + ' stops   |   ' + route.miles.toFixed(1) + ' miles   |   about ' +
+      Math.round(route.minutes) + ' minutes ' + travelWord + '   |   ' + route.made, M, M + 32);
     const all = [];
     route.legs.forEach(l => l.line.forEach(p => all.push(p)));
     wardRings.forEach(r => r.forEach(p => all.push(p)));
@@ -706,7 +875,7 @@ async function savePdf() {
     pdf.setDrawColor(80); pdf.rect(M, M + 44, MW, OH);
     pdf.setFontSize(7); pdf.text('Map data © OpenStreetMap contributors', M, M + 44 + OH + 9);
     const items = route.stops.map(s => s.n + '.  ' + s.pc + (s.count > 1 ? '  (' + s.count + ')' : ''));
-    items.push('Back to start: ' + route.start.pc);
+    if (route.roundTrip !== false) items.push('Back to start: ' + route.start.pc);
     pdf.setFontSize(9.5);
     let top = M + 44 + OH + 26, i = 0;
     while (i < items.length) {
@@ -751,10 +920,10 @@ async function savePdf() {
       pdf.addImage(limg, 'JPEG', x, y + CAP, CW, MH);
       pdf.setDrawColor(80); pdf.rect(x, y + CAP, CW, MH);
     }
-    say('Making the PDF: saving…');
-    saveBlob(pdf.output('blob'), fileName('pdf'));
-    say('PDF saved: ' + fileName('pdf') + (tiles ? '' : ' (without the street map: the map tiles could not be loaded)') +
-        '. Find it in the Files app (Downloads).', !tiles);
+    pdfReady = { blob: pdf.output('blob'), name: fileName('pdf') };
+    $('btnPdf').textContent = 'Save PDF to Files';
+    say('PDF made: ' + pdfReady.name + (tiles ? '' : ' (without the street map: the map tiles could not be loaded)') +
+        '. Tap Save PDF to Files.', !tiles);
   } catch (e) {
     say('Could not make the PDF: ' + e.message + '.', true);
   }
@@ -774,6 +943,8 @@ $('start').value = store.get('start', '');
 const sc = store.get('scope', 'ward'), tr = store.get('travel', 'drive');
 const scEl = document.querySelector('input[name=scope][value="' + sc + '"]');
 const trEl = document.querySelector('input[name=travel][value="' + tr + '"]');
+const fiEl = document.querySelector('input[name=finish][value="' + store.get('finish', 'start') + '"]');
+if (fiEl) fiEl.checked = true;
 if (scEl) scEl.checked = true;
 if (trEl) trEl.checked = true;
 $('wardBox').hidden = sc !== 'ward';
