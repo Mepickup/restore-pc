@@ -111,7 +111,7 @@ text-align:center;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.35)}
     <details id="stopBox" hidden><summary>Stops in order</summary><ol id="stops"></ol></details>
   </div>
   <p class="note">Postcodes: postcodes.io. Roads: OSRM. Map: © OpenStreetMap contributors. Boundaries: Office for National Statistics (Open Government Licence).
-  Your file stays on this device; only postcodes are sent for look-up. Version 3.</p>
+  Your file stays on this device; only postcodes are sent for look-up. Version 4.</p>
 </div>
 <div id="map"></div>
 
@@ -658,7 +658,7 @@ function drawRoute() {
   if (pointLayer) { map.removeLayer(pointLayer); pointLayer = null; $('btnPoints').textContent = 'Show points'; }
   routeLayer = L.layerGroup().addTo(map);
   if (wardRings.length)
-    wardLayer = L.polygon(wardRings, { color: '#c0392b', weight: 2, fill: false }).addTo(map);
+    wardLayer = L.polygon(wardRings, { color: '#c0392b', weight: 4, opacity: 0.85, fill: false }).addTo(map);
   const line = [];
   route.legs.forEach(l => l.line.forEach(p => line.push(p)));
   L.polyline(line, { color: '#1e6fff', weight: 4, opacity: .85 }).addTo(routeLayer);
@@ -854,6 +854,7 @@ async function savePdf() {
     const pdf = new window.jspdf.jsPDF({ unit: 'pt', format: 'a4' });
     const M = 36, PW = 595, PH = 842, MW = PW - 2 * M;
     const travelWord = SERVICES[route.travel].word;
+    const titleName = route.label + ' (' + travelWord + ' route)';
     let withTiles = true, tiles = 0;
     async function picture(W, H, pts, maxZ, pad, draw) {
       try {
@@ -868,7 +869,7 @@ async function savePdf() {
     // page 1: the whole route and the list of stops
     say('Making the PDF: the overview map…');
     pdf.setFont('helvetica', 'bold'); pdf.setFontSize(17);
-    pdf.text('Route: ' + route.label, M, M + 14);
+    pdf.text('Route: ' + titleName, M, M + 14);
     pdf.setFont('helvetica', 'normal'); pdf.setFontSize(10);
     pdf.text((route.roundTrip === false ? 'Start: ' + route.start.pc + '   |   finish: ' +
       route.stops[route.stops.length - 1].pc : 'Start and finish: ' + route.start.pc) + '   |   ' +
@@ -880,7 +881,7 @@ async function savePdf() {
     all.push([route.start.lat, route.start.lng]);
     const OH = 440;
     const img = await picture(1100, Math.round(1100 * OH / MW), all, 17, 1.12, (g, to) => {
-      wardRings.forEach(r => canvasLine(g, to, r, '#c0392b', 3));
+      wardRings.forEach(r => canvasLine(g, to, r, '#c0392b', 5));
       route.legs.forEach(l => canvasLine(g, to, l.line, '#1e6fff', 4));
       route.stops.forEach(s => canvasPin(g, to(s.lat, s.lng), String(s.n), false, 11));
       canvasPin(g, to(route.start.lat, route.start.lng), 'S', true, 12);
@@ -900,7 +901,7 @@ async function savePdf() {
       if (i < items.length) {
         pdf.addPage(); top = M + 20;
         pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11);
-        pdf.text('Route: ' + route.label + ' (continued)', M, M + 4);
+        pdf.text('Route: ' + titleName + ' (continued)', M, M + 4);
         pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9.5);
       }
     }
@@ -912,7 +913,7 @@ async function savePdf() {
         say('Making the PDF: leg maps ' + (k + 1) + ' to ' + Math.min(k + 8, legs.length) + ' of ' + legs.length + '…');
         pdf.addPage();
         pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11);
-        pdf.text(route.label + ': leg by leg (page ' + (k / 8 + 1) + ')', M, M + 4);
+        pdf.text(titleName + ': leg by leg (page ' + (k / 8 + 1) + ')', M, M + 4);
         pdf.setFont('helvetica', 'normal'); pdf.setFontSize(6.5);
         pdf.text('Map data © OpenStreetMap contributors', M, PH - M + 14);
       }
