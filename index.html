@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Routing">
+<title>Routing</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+/* Routing: plan a round trip through a list of postcodes (leafleting,
+   canvassing, postal votes). Everything happens in the browser; the CSV is
+   read on this device and only postcodes are sent to the look-up services. */
+:root{color-scheme:light dark;--bg:light-dark(#f6f7f4,#10181d);--panel:light-dark(#ffffff,#18242b);
+--ink:light-dark(#13242e,#e8eef0);--soft:light-dark(#5b6b73,#9fb0b7);--line:light-dark(#d9dfdc,#2c3b43);
+--accent:#0a6b5a;--route:#1e6fff;--good:#18803c;--bad:#c41e2a}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+display:grid;grid-template-columns:360px 1fr;overflow:hidden}
+#panel{background:var(--panel);border-right:1px solid var(--line);overflow-y:auto;padding:16px 16px 28px;
+padding-top:max(16px,env(safe-area-inset-top))}
+#map{height:100%;width:100%}
+h1{font-size:26px;line-height:1.1;margin:0 0 2px}
+.sub{color:var(--soft);font-size:14px;margin:0 0 14px}
+.step{border-top:1px solid var(--line);padding:12px 0}
+.step h2{font-size:15px;margin:0 0 8px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button,.btn{font:inherit;font-size:16px;min-height:44px;padding:8px 14px;border-radius:10px;border:1px solid var(--line);
+background:var(--bg);color:var(--ink);cursor:pointer}
+button.main{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;width:100%}
+button:disabled{opacity:.45;cursor:default}
+input[type=text],select{font:inherit;font-size:16px;min-height:44px;padding:8px 10px;border-radius:10px;
+border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%}
+.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg label{flex:1;text-align:center;padding:10px 6px;cursor:pointer;font-size:15px}
+.seg input{position:absolute;opacity:0;pointer-events:none}
+.seg label:has(input:checked){background:var(--accent);color:#fff}
+.note{font-size:14px;color:var(--soft);margin:6px 0 0}
+#msg{margin:10px 0 0;padding:10px 12px;border-radius:10px;font-size:15px;display:none;white-space:pre-wrap}
+#msg.good{display:block;background:color-mix(in srgb,var(--good) 14%,transparent);border:1px solid var(--good)}
+#msg.bad{display:block;background:color-mix(in srgb,var(--bad) 14%,transparent);border:1px solid var(--bad)}
+#summary{font-size:15px;margin:8px 0}
+#summary b{font-size:18px}
+details{margin-top:8px}
+summary{cursor:pointer;font-weight:600;font-size:15px;min-height:32px}
+#stops{font-size:14px;columns:2;column-gap:16px;margin:6px 0 0;padding-left:0;list-style:none}
+#stops li{break-inside:avoid;padding:1px 0}
+.pin{width:26px;height:26px;border-radius:13px;background:var(--route);color:#fff;font:700 12px/22px sans-serif;
+text-align:center;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.35)}
+.pin.start{background:#0a8f3c}
+.dot{width:12px;height:12px;border-radius:6px;background:#d6202a;border:1.5px solid #fff}
+@media (max-width:760px){body{grid-template-columns:1fr;grid-template-rows:auto 55vh;overflow:auto;height:auto}
+#panel{border-right:0;border-bottom:1px solid var(--line)}#map{height:55vh}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>Routing</h1>
+  <p class="sub">The shortest round trip through a list of postcodes, with a PDF and a satnav file.</p>
+
+  <div class="step">
+    <h2>1. Route points</h2>
+    <div class="row">
+      <label class="btn" for="file">Choose CSV file</label>
+      <input type="file" id="file" accept=".csv,text/csv,text/plain" hidden>
+      <button id="btnPoints" disabled>Show points</button>
+    </div>
+    <p class="note" id="fileNote">No file chosen yet. The first postcode in each row is used.</p>
+  </div>
+
+  <div class="step">
+    <h2>2. Start and finish</h2>
+    <input type="text" id="start" placeholder="Starting postcode, e.g. BB9 7AA" autocomplete="off"
+      autocorrect="off" autocapitalize="characters" spellcheck="false">
+  </div>
+
+  <div class="step">
+    <h2>3. Which points</h2>
+    <div class="seg">
+      <label><input type="radio" name="scope" value="ward" checked>One ward</label>
+      <label><input type="radio" name="scope" value="all">Whole file</label>
+    </div>
+    <div id="wardBox" style="margin-top:8px">
+      <select id="ward"><option value="">Choose a CSV file first</option></select>
+    </div>
+  </div>
+
+  <div class="step">
+    <h2>4. Travel</h2>
+    <div class="seg">
+      <label><input type="radio" name="travel" value="drive" checked>Drive</label>
+      <label><input type="radio" name="travel" value="walk">Walk</label>
+    </div>
+  </div>
+
+  <div class="step">
+    <button class="main" id="btnRoute">Create route</button>
+    <div id="msg"></div>
+    <div id="summary"></div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnPdf" disabled>Save PDF</button>
+      <button id="btnGpx" disabled>Save satnav file</button>
+      <button id="btnClear" disabled>Clear</button>
+    </div>
+    <details id="stopBox" hidden><summary>Stops in order</summary><ol id="stops"></ol></details>
+  </div>
+  <p class="note">Postcodes: postcodes.io. Roads: OSRM. Map: © OpenStreetMap contributors. Ward boundaries: MapIt.
+  Your file stays on this device; only postcodes are sent for look-up.</p>
+</div>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+{
+// ------------------------------------------------------------ settings
+const SERVICES = {
+  drive: { base: 'https://router.project-osrm.org', speed: 12.5, word: 'driving' },
+  walk: { base: 'https://routing.openstreetmap.de/routed-foot', speed: 1.4, word: 'walking' }
+};
+const PAUSE = 1500;                       // ms between routing requests
+const PC_RE = /\b([A-Z]{1,2}[0-9][A-Z0-9]?)\s*([0-9][A-Z]{2})\b/i;
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('routing.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('routing.' + k, JSON.stringify(v)); } catch (e) {} }
+};
+
+let points = null;      // {pc: {lat, lng, ward, wardCode}} for the file's postcodes
+let counts = {};        // {pc: rows in the file}
+let order = [];         // postcodes in file order
+let missing = 0;
+let route = null;       // the last route made
+let busy = false;
+let wardRings = [];     // [[lat, lng]...] outer rings of the route's ward
+const cache = store.get('postcodes', {});
+
+// ------------------------------------------------------------ messages
+function say(text, bad) {
+  const m = $('msg');
+  m.textContent = text;
+  m.className = bad ? 'bad' : 'good';
+}
+function setBusy(b) {
+  busy = b;
+  ['btnRoute', 'btnPdf', 'btnGpx', 'btnClear', 'btnPoints'].forEach(id => {
+    const el = $(id);
+    if (b) { el.dataset.was = el.disabled ? '1' : ''; el.disabled = true; }
+    else el.disabled = el.dataset.was === '1';
+  });
+  $('btnRoute').disabled = b;
+  if (!b) refreshButtons();
+}
+function refreshButtons() {
+  $('btnPdf').disabled = !route;
+  $('btnGpx').disabled = !route;
+  $('btnClear').disabled = !route && !pointLayer;
+  $('btnPoints').disabled = !points;
+}
+
+// ------------------------------------------------------------ map
+const map = L.map('map', { zoomControl: true }).setView([53.86, -2.2], 11);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '© OpenStreetMap contributors'
+}).addTo(map);
+let pointLayer = null, routeLayer = null, wardLayer = null;
+const pinIcon = (label, start) => L.divIcon({ className: '', iconSize: [26, 26],
+  html: '<div class="pin' + (start ? ' start' : '') + '">' + label + '</div>' });
+
+// ------------------------------------------------------------ the CSV file
+function parseCsv(text) {
+  const out = [];
+  text.replace(/^﻿/, '').split(/\r?\n/).forEach(line => {
+    const cells = [];
+    let cur = '', q = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (q) {
+        if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+        else if (ch === '"') q = false;
+        else cur += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === ',') { cells.push(cur); cur = ''; }
+      else cur += ch;
+    }
+    cells.push(cur);
+    for (const c of cells) {
+      const m = PC_RE.exec(c);
+      if (m) { out.push((m[1] + ' ' + m[2]).toUpperCase()); break; }
+    }
+  });
+  return out;
+}
+
+async function useFileText(text, name) {
+  const pcs = parseCsv(text);
+  if (!pcs.length) { say('No postcodes found in ' + name + '.', true); return; }
+  counts = {}; order = [];
+  pcs.forEach(pc => { if (!counts[pc]) { counts[pc] = 0; order.push(pc); } counts[pc]++; });
+  $('fileNote').textContent = name + ': ' + pcs.length + ' postcodes (' + order.length + ' different). Kept on this device.';
+  store.set('file', { name: name, text: text });
+  setBusy(true);
+  try {
+    const found = await lookup(order);
+    points = {};
+    order.forEach(pc => { if (found[pc]) points[pc] = found[pc]; });
+    missing = order.length - Object.keys(points).length;
+    fillWards();
+    say('Ready: ' + Object.keys(points).length + ' postcodes found' +
+        (missing ? ', ' + missing + ' not found (check the file for typos).' : '.') + ' Choose a ward or the whole file, then Create route.', missing > 0);
+  } catch (e) {
+    say('Could not look up the postcodes: ' + e.message + '. Check the internet connection and choose the file again.', true);
+  }
+  setBusy(false);
+}
+
+$('file').addEventListener('change', async ev => {
+  const f = ev.target.files[0];
+  if (!f) return;
+  const text = await f.text();
+  ev.target.value = '';
+  clearAll();
+  useFileText(text, f.name);
+});
+
+function fillWards() {
+  const w = {};
+  Object.keys(points).forEach(pc => {
+    const n = points[pc].ward || '(no ward)';
+    w[n] = (w[n] || 0) + counts[pc];
+  });
+  const list = Object.keys(w).sort((a, b) => w[b] - w[a] || a.localeCompare(b));
+  const sel = $('ward');
+  const keep = store.get('ward', '');
+  sel.innerHTML = '';
+  const ph = document.createElement('option');
+  ph.value = ''; ph.textContent = 'Choose a ward…';
+  sel.appendChild(ph);
+  list.forEach(n => {
+    const o = document.createElement('option');
+    o.value = n; o.textContent = n + ' (' + w[n] + ')';
+    sel.appendChild(o);
+  });
+  sel.value = list.includes(keep) ? keep : '';
+}
+
+// ------------------------------------------------------------ network
+async function getJson(url, opts, tries) {
+  let last = '';
+  for (let a = 0; a < tries; a++) {
+    if (a) await sleep(PAUSE * a);
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 45000);
+      let r;
+      try { r = await fetch(url, Object.assign({}, opts || {}, { signal: ctl.signal })); }
+      finally { clearTimeout(timer); }
+      if (!r.ok) throw new Error('status ' + r.status);
+      return await r.json();
+    } catch (e) { last = e.name === 'AbortError' ? 'no answer' : e.message; }
+  }
+  throw new Error(last || 'no answer');
+}
+
+async function lookup(pcs) {
+  const need = pcs.filter(pc => !cache[pc]);
+  for (let i = 0; i < need.length; i += 100) {
+    const chunk = need.slice(i, i + 100);
+    say('Looking up postcodes: ' + Math.min(i + 100, need.length) + ' of ' + need.length + '…');
+    const d = await getJson('https://api.postcodes.io/postcodes', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ postcodes: chunk })
+    }, 3);
+    (d.result || []).forEach((x, k) => {
+      const p = x && x.result;
+      if (p && p.latitude != null)
+        cache[chunk[k]] = { lat: p.latitude, lng: p.longitude, ward: p.admin_ward || '',
+                            wardCode: (p.codes && p.codes.admin_ward) || '' };
+    });
+  }
+  store.set('postcodes', cache);
+  const out = {};
+  pcs.forEach(pc => { if (cache[pc]) out[pc] = cache[pc]; });
+  return out;
+}
+
+function km(a, b) {
+  const r = Math.PI / 180;
+  const h = Math.sin((b[0] - a[0]) * r / 2) ** 2 +
+    Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin((b[1] - a[1]) * r / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+const lngLat = p => p[1].toFixed(6) + ',' + p[0].toFixed(6);
+
+// road times and distances between every pair of points; over 100 points
+// the table is built from blocks of 50, two blocks per request
+async function roadTable(coords, travel) {
+  const n = coords.length, svc = SERVICES[travel];
+  const secs = [], dist = [];
+  for (let i = 0; i < n; i++) {
+    secs.push([]); dist.push([]);
+    for (let j = 0; j < n; j++) {
+      const m = km(coords[i], coords[j]) * 1300;
+      dist[i].push(m); secs[i].push(m / svc.speed);
+    }
+  }
+  const groups = [];
+  if (n <= 100) groups.push(coords.map((c, k) => k));
+  else {
+    const blocks = [];
+    for (let s = 0; s < n; s += 50) {
+      const b = [];
+      for (let k = s; k < Math.min(n, s + 50); k++) b.push(k);
+      blocks.push(b);
+    }
+    for (let x = 0; x < blocks.length; x++)
+      for (let y = x + 1; y < blocks.length; y++) groups.push(blocks[x].concat(blocks[y]));
+  }
+  let failed = 0;
+  for (let g = 0; g < groups.length; g++) {
+    const idx = groups[g];
+    say('Road distances: request ' + (g + 1) + ' of ' + groups.length + '…');
+    try {
+      const d = await getJson(svc.base + '/table/v1/driving/' + idx.map(k => lngLat(coords[k])).join(';') +
+                              '?annotations=duration,distance', null, 3);
+      if (d.code !== 'Ok') throw new Error(d.code);
+      for (let a = 0; a < idx.length; a++)
+        for (let c = 0; c < idx.length; c++) {
+          const t = d.durations[a][c], m = d.distances ? d.distances[a][c] : null;
+          if (t != null) secs[idx[a]][idx[c]] = t;
+          if (m != null) dist[idx[a]][idx[c]] = m;
+        }
+    } catch (e) { failed++; }
+    if (g < groups.length - 1) await sleep(PAUSE);
+  }
+  return { secs, dist, failed, requests: groups.length };
+}
+
+// round trip from point 0: nearest neighbour, then 2-opt
+function bestOrder(cost, ms) {
+  const n = cost.length, ord = [0], left = new Set();
+  for (let i = 1; i < n; i++) left.add(i);
+  while (left.size) {
+    const last = ord[ord.length - 1];
+    let best = -1;
+    left.forEach(j => { if (best < 0 || cost[last][j] < cost[last][best]) best = j; });
+    ord.push(best); left.delete(best);
+  }
+  const deadline = Date.now() + ms;
+  let improved = n > 3;
+  while (improved && Date.now() < deadline) {
+    improved = false;
+    for (let p = 1; p < n - 1; p++)
+      for (let q = p + 1; q < n; q++) {
+        const a = ord[p - 1], b = ord[p], c = ord[q], d = ord[(q + 1) % n];
+        if (cost[a][c] + cost[b][d] < cost[a][b] + cost[c][d] - 1e-9) {
+          const mid = ord.slice(p, q + 1).reverse();
+          for (let r = 0; r < mid.length; r++) ord[p + r] = mid[r];
+          improved = true;
+        }
+      }
+  }
+  return ord;
+}
+
+// road shape, distance and time of each leg, 60 legs per request
+async function roadLegs(coords, fallback, travel) {
+  const STEP = 60, nreq = Math.max(1, Math.floor((coords.length - 2) / STEP) + 1);
+  let legs = [], failed = 0, total = 0;
+  for (let i = 0; i < coords.length - 1; i += STEP) {
+    const part = coords.slice(i, i + STEP + 1);
+    total++;
+    say('Road shapes: request ' + total + ' of ' + nreq + '…');
+    let got;
+    try {
+      const d = await getJson(SERVICES[travel].base + '/route/v1/driving/' + part.map(lngLat).join(';') +
+                              '?overview=false&steps=true&geometries=geojson', null, 2);
+      if (d.code !== 'Ok') throw new Error(d.code);
+      got = d.routes[0].legs.map(leg => {
+        const line = [];
+        leg.steps.forEach(st => st.geometry.coordinates.forEach(c => {
+          const l = line[line.length - 1];
+          if (!l || l[0] !== c[1] || l[1] !== c[0]) line.push([c[1], c[0]]);
+        }));
+        return { line, metres: leg.distance, secs: leg.duration };
+      });
+      if (got.length !== part.length - 1) throw new Error('wrong number of legs');
+    } catch (e) {
+      failed++;
+      got = [];
+      for (let k = 0; k < part.length - 1; k++) {
+        const f = fallback(i + k);
+        got.push({ line: [part[k].slice(), part[k + 1].slice()], metres: f[0], secs: f[1] });
+      }
+    }
+    legs = legs.concat(got);
+    if (i + STEP < coords.length - 1) await sleep(PAUSE);
+  }
+  return { legs, failed, requests: total };
+}
+
+// ------------------------------------------------------------ ward boundary (MapIt)
+async function loadWardRings(code) {
+  if (!code) return [];
+  const saved = store.get('ward.' + code, null);
+  if (saved) return saved;
+  try {
+    const area = await getJson('https://mapit.mysociety.org/code/gss/' + code, null, 2);
+    const gj = await getJson('https://mapit.mysociety.org/area/' + area.id + '.geojson', null, 2);
+    const rings = [];
+    const poly = p => { if (p && p[0]) rings.push(p[0].map(c => [c[1], c[0]])); };
+    const geom = g => {
+      if (!g) return;
+      if (g.type === 'Polygon') poly(g.coordinates);
+      else if (g.type === 'MultiPolygon') g.coordinates.forEach(poly);
+      else if (g.type === 'GeometryCollection') (g.geometries || []).forEach(geom);
+      else if (g.type === 'Feature') geom(g.geometry);
+      else if (g.type === 'FeatureCollection') (g.features || []).forEach(geom);
+    };
+    geom(gj);
+    store.set('ward.' + code, rings);
+    return rings;
+  } catch (e) { return []; }
+}
+
+// ------------------------------------------------------------ making a route
+async function createRoute() {
+  if (busy) return;
+  if (!points) { say('Choose your CSV file first (step 1).', true); return; }
+  const m = PC_RE.exec($('start').value || '');
+  if (!m) { say('Enter a valid starting postcode, e.g. BB9 7AA.', true); return; }
+  const start = (m[1] + ' ' + m[2]).toUpperCase();
+  $('start').value = start;
+  store.set('start', start);
+  const scope = document.querySelector('input[name=scope]:checked').value;
+  const travel = document.querySelector('input[name=travel]:checked').value;
+  store.set('scope', scope); store.set('travel', travel);
+  let pcs = Object.keys(points), label = 'Whole file', ward = '';
+  if (scope === 'ward') {
+    ward = $('ward').value;
+    if (!ward) { say('Pick a ward from the list in step 3.', true); return; }
+    store.set('ward', ward);
+    pcs = pcs.filter(pc => (points[pc].ward || '(no ward)') === ward);
+    label = ward + ' ward';
+  }
+  pcs = pcs.filter(pc => pc !== start);
+  if (!pcs.length) { say('No postcodes to visit.', true); return; }
+
+  setBusy(true);
+  try {
+    say('Looking up the starting postcode…');
+    const sp = (await lookup([start]))[start];
+    if (!sp) throw new Error('the starting postcode ' + start + ' was not found');
+    const names = [start].concat(pcs);
+    const coords = names.map(pc => pc === start ? [sp.lat, sp.lng] : [points[pc].lat, points[pc].lng]);
+    say('Working out the best route for ' + pcs.length + ' postcodes…');
+    const t = await roadTable(coords, travel);
+    say('Choosing the best order for ' + pcs.length + ' stops…');
+    await sleep(50);
+    const ord = bestOrder(t.secs, 20000);
+    const stops = [];
+    for (let k = 1; k < ord.length; k++) {
+      const i = ord[k];
+      stops.push({ n: k, pc: names[i], lat: coords[i][0], lng: coords[i][1], count: counts[names[i]] || 1 });
+    }
+    const ring = ord.concat([0]);
+    const lg = await roadLegs(ring.map(i => coords[i].slice()),
+      k => [t.dist[ring[k]][ring[k + 1]], t.secs[ring[k]][ring[k + 1]]], travel);
+    const labels = ['S'].concat(stops.map(s => String(s.n)), ['S']);
+    const pcsRing = [start].concat(stops.map(s => s.pc), [start]);
+    let metres = 0, secs = 0;
+    lg.legs.forEach((leg, i) => {
+      metres += leg.metres; secs += leg.secs;
+      Object.assign(leg, { from: labels[i], to: labels[i + 1], fromPc: pcsRing[i], toPc: pcsRing[i + 1],
+                           count: i < stops.length ? stops[i].count : 0 });
+    });
+    if (ward) {
+      say('Getting the ward boundary…');
+      const code = (points[pcs[0]] || {}).wardCode;
+      wardRings = await loadWardRings(code);
+    } else wardRings = [];
+    route = { start: { pc: start, lat: sp.lat, lng: sp.lng }, stops, legs: lg.legs, travel, label, ward,
+              miles: metres / 1609.34, minutes: secs / 60, estimated: t.failed + lg.failed,
+              requests: t.requests + lg.requests, made: new Date().toLocaleDateString('en-GB',
+              { day: 'numeric', month: 'long', year: 'numeric' }) };
+    store.set('route', route); store.set('wardRings', wardRings);
+    drawRoute();
+    let note = '';
+    if (missing) note += ' ' + missing + (missing === 1 ? ' postcode' : ' postcodes') + ' in the file could not be found.';
+    if (route.estimated) note += ' Warning: ' + route.estimated + ' of ' + route.requests +
+      ' routing requests failed, so some distances are straight-line estimates.';
+    say('Route ready.' + note, !!route.estimated);
+  } catch (e) {
+    say('Could not make the route: ' + e.message + '.', true);
+  }
+  setBusy(false);
+}
+
+function drawRoute() {
+  if (routeLayer) map.removeLayer(routeLayer);
+  if (wardLayer) { map.removeLayer(wardLayer); wardLayer = null; }
+  if (pointLayer) { map.removeLayer(pointLayer); pointLayer = null; $('btnPoints').textContent = 'Show points'; }
+  routeLayer = L.layerGroup().addTo(map);
+  if (wardRings.length)
+    wardLayer = L.polygon(wardRings, { color: '#c0392b', weight: 2, fill: false }).addTo(map);
+  const line = [];
+  route.legs.forEach(l => l.line.forEach(p => line.push(p)));
+  L.polyline(line, { color: '#1e6fff', weight: 4, opacity: .85 }).addTo(routeLayer);
+  L.marker([route.start.lat, route.start.lng], { icon: pinIcon('S', true) })
+    .bindTooltip('Start and finish: ' + route.start.pc).addTo(routeLayer);
+  route.stops.forEach(s => L.marker([s.lat, s.lng], { icon: pinIcon(s.n) })
+    .bindTooltip(s.n + '. ' + s.pc + (s.count > 1 ? ' (' + s.count + ')' : '')).addTo(routeLayer));
+  map.fitBounds(L.latLngBounds(line.length ? line : [[route.start.lat, route.start.lng]]), { padding: [30, 30] });
+  $('summary').innerHTML = '';
+  const b = document.createElement('b');
+  b.textContent = route.label;
+  $('summary').append(b, document.createElement('br'),
+    route.stops.length + ' stops · ' + route.miles.toFixed(1) + ' miles · about ' +
+    Math.round(route.minutes) + ' minutes ' + SERVICES[route.travel].word + ' · round trip from ' + route.start.pc);
+  const ol = $('stops');
+  ol.innerHTML = '';
+  route.stops.forEach(s => {
+    const li = document.createElement('li');
+    li.textContent = s.n + '. ' + s.pc + (s.count > 1 ? ' (' + s.count + ')' : '');
+    ol.appendChild(li);
+  });
+  $('stopBox').hidden = false;
+  refreshButtons();
+}
+
+function clearAll() {
+  if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+  if (wardLayer) { map.removeLayer(wardLayer); wardLayer = null; }
+  if (pointLayer) { map.removeLayer(pointLayer); pointLayer = null; }
+  $('btnPoints').textContent = 'Show points';
+  route = null; wardRings = [];
+  store.set('route', null);
+  $('summary').textContent = '';
+  $('stopBox').hidden = true;
+  $('msg').className = '';
+  refreshButtons();
+}
+
+function togglePoints() {
+  if (pointLayer) { map.removeLayer(pointLayer); pointLayer = null; $('btnPoints').textContent = 'Show points'; refreshButtons(); return; }
+  if (!points) return;
+  pointLayer = L.layerGroup().addTo(map);
+  const b = [];
+  Object.keys(points).forEach(pc => {
+    const p = points[pc];
+    L.marker([p.lat, p.lng], { icon: L.divIcon({ className: '', iconSize: [12, 12], html: '<div class="dot"></div>' }) })
+      .bindTooltip(pc + (counts[pc] > 1 ? ' (' + counts[pc] + ')' : '') + (p.ward ? ' · ' + p.ward : '')).addTo(pointLayer);
+    b.push([p.lat, p.lng]);
+  });
+  if (b.length) map.fitBounds(L.latLngBounds(b), { padding: [30, 30] });
+  $('btnPoints').textContent = 'Hide points';
+  refreshButtons();
+}
+
+// ------------------------------------------------------------ saving files
+function fileName(ext) {
+  return 'Route ' + (route.label.replace(/[^A-Za-z0-9]+/g, ' ').trim() || 'route') + '.' + ext;
+}
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
+const xml = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+function saveGpx() {
+  if (!route) return;
+  const out = ['<?xml version="1.0" encoding="UTF-8"?>',
+    '<gpx version="1.1" creator="Routing" xmlns="http://www.topografix.com/GPX/1/1">',
+    '<metadata><name>Route: ' + xml(route.label) + '</name></metadata>'];
+  const wpt = (p, name, desc) => '<wpt lat="' + p.lat.toFixed(6) + '" lon="' + p.lng.toFixed(6) + '"><name>' +
+    xml(name) + '</name>' + (desc ? '<desc>' + xml(desc) + '</desc>' : '') + '</wpt>';
+  out.push(wpt(route.start, 'Start ' + route.start.pc, 'Start and finish'));
+  route.stops.forEach(s => out.push(wpt(s, s.n + ' ' + s.pc, s.count > 1 ? s.count + ' at this postcode' : '')));
+  out.push('<rte><name>' + xml(route.label) + '</name>');
+  const rpt = (p, name) => '<rtept lat="' + p.lat.toFixed(6) + '" lon="' + p.lng.toFixed(6) + '"><name>' + xml(name) + '</name></rtept>';
+  out.push(rpt(route.start, 'Start ' + route.start.pc));
+  route.stops.forEach(s => out.push(rpt(s, s.n + ' ' + s.pc)));
+  out.push(rpt(route.start, 'Finish ' + route.start.pc), '</rte>');
+  out.push('<trk><name>' + xml(route.label) + ' (roads)</name><trkseg>');
+  route.legs.forEach(l => l.line.forEach(p => out.push('<trkpt lat="' + p[0].toFixed(6) + '" lon="' + p[1].toFixed(6) + '"/>')));
+  out.push('</trkseg></trk></gpx>');
+  saveBlob(new Blob([out.join('\n')], { type: 'application/gpx+xml' }), fileName('gpx'));
+  say('Satnav file saved: ' + fileName('gpx') + '. Find it in the Files app (Downloads), then share it to your satnav app.');
+}
+
+// --- map pictures for the PDF: OpenStreetMap tiles drawn on a canvas
+const tileCache = new Map();
+function tile(z, x, y) {
+  const key = z + '/' + x + '/' + y;
+  if (!tileCache.has(key)) tileCache.set(key, new Promise(res => {
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    im.onload = () => res(im);
+    im.onerror = () => res(null);
+    im.src = 'https://tile.openstreetmap.org/' + key + '.png';
+  }));
+  return tileCache.get(key);
+}
+const world = (lat, lng, z) => {
+  const s = 256 * 2 ** z, r = lat * Math.PI / 180;
+  return [(lng + 180) / 360 * s, (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * s];
+};
+
+async function mapPicture(W, H, pts, maxZ, pad, draw, withTiles) {
+  let lat0 = Infinity, lat1 = -Infinity, lng0 = Infinity, lng1 = -Infinity;
+  pts.forEach(p => { lat0 = Math.min(lat0, p[0]); lat1 = Math.max(lat1, p[0]); lng0 = Math.min(lng0, p[1]); lng1 = Math.max(lng1, p[1]); });
+  let z = maxZ, a, b;
+  for (; z > 3; z--) {
+    a = world(lat1, lng0, z); b = world(lat0, lng1, z);
+    if ((b[0] - a[0]) * pad <= W && (b[1] - a[1]) * pad <= H) break;
+  }
+  a = world(lat1, lng0, z); b = world(lat0, lng1, z);
+  const cx = (a[0] + b[0]) / 2, cy = (a[1] + b[1]) / 2;
+  const need = Math.max((b[0] - a[0]) * pad / W, (b[1] - a[1]) * pad / H, 300 / W);
+  const sc = 1 / need, vw = W / sc, vh = H / sc, vx = cx - vw / 2, vy = cy - vh / 2;
+  const cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#ecece8'; g.fillRect(0, 0, W, H);
+  let drawn = 0;
+  if (withTiles) {
+    const tx0 = Math.floor(vx / 256), tx1 = Math.floor((vx + vw) / 256);
+    const ty0 = Math.floor(vy / 256), ty1 = Math.floor((vy + vh) / 256);
+    if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 36) {
+      const jobs = [];
+      for (let tx = tx0; tx <= tx1; tx++)
+        for (let ty = ty0; ty <= ty1; ty++) jobs.push(tile(z, tx, ty).then(im => ({ im, tx, ty })));
+      (await Promise.all(jobs)).forEach(t => {
+        if (!t.im) return;
+        g.drawImage(t.im, (t.tx * 256 - vx) * sc, (t.ty * 256 - vy) * sc, 256 * sc + 0.5, 256 * sc + 0.5);
+        drawn++;
+      });
+    }
+  }
+  const to = (lat, lng) => { const w = world(lat, lng, z); return [(w[0] - vx) * sc, (w[1] - vy) * sc]; };
+  draw(g, to);
+  return { url: cv.toDataURL('image/jpeg', 0.82), drawn };
+}
+
+function canvasLine(g, to, pts, colour, width) {
+  if (pts.length < 2) return;
+  g.strokeStyle = colour; g.lineWidth = width; g.lineJoin = g.lineCap = 'round';
+  g.beginPath();
+  pts.forEach((p, i) => { const q = to(p[0], p[1]); i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]); });
+  g.stroke();
+}
+function canvasPin(g, xy, label, start, r) {
+  g.beginPath(); g.arc(xy[0], xy[1], r, 0, 2 * Math.PI);
+  g.fillStyle = start ? '#0a8f3c' : '#1e6fff'; g.fill();
+  g.lineWidth = r / 5; g.strokeStyle = '#fff'; g.stroke();
+  g.fillStyle = '#fff'; g.font = 'bold ' + Math.round(r * (label.length > 2 ? 0.8 : 1)) + 'px sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(label, xy[0], xy[1] + 0.5);
+}
+
+async function savePdf() {
+  if (!route || busy) return;
+  if (!window.jspdf) { say('The PDF maker did not load. Check the internet connection and reload the page.', true); return; }
+  setBusy(true);
+  try {
+    const pdf = new window.jspdf.jsPDF({ unit: 'pt', format: 'a4' });
+    const M = 36, PW = 595, PH = 842, MW = PW - 2 * M;
+    const travelWord = SERVICES[route.travel].word;
+    let withTiles = true, tiles = 0;
+    async function picture(W, H, pts, maxZ, pad, draw) {
+      try {
+        const r = await mapPicture(W, H, pts, maxZ, pad, draw, withTiles);
+        tiles += r.drawn;
+        return r.url;
+      } catch (e) {                 // street map refused: carry on without it
+        withTiles = false;
+        return (await mapPicture(W, H, pts, maxZ, pad, draw, false)).url;
+      }
+    }
+    // page 1: the whole route and the list of stops
+    say('Making the PDF: the overview map…');
+    pdf.setFont('helvetica', 'bold'); pdf.setFontSize(17);
+    pdf.text('Route: ' + route.label, M, M + 14);
+    pdf.setFont('helvetica', 'normal'); pdf.setFontSize(10);
+    pdf.text('Start and finish: ' + route.start.pc + '   |   ' + route.stops.length + ' stops   |   ' +
+      route.miles.toFixed(1) + ' miles   |   about ' + Math.round(route.minutes) + ' minutes ' + travelWord +
+      '   |   ' + route.made, M, M + 32);
+    const all = [];
+    route.legs.forEach(l => l.line.forEach(p => all.push(p)));
+    wardRings.forEach(r => r.forEach(p => all.push(p)));
+    all.push([route.start.lat, route.start.lng]);
+    const OH = 440;
+    const img = await picture(1100, Math.round(1100 * OH / MW), all, 17, 1.12, (g, to) => {
+      wardRings.forEach(r => canvasLine(g, to, r, '#c0392b', 3));
+      route.legs.forEach(l => canvasLine(g, to, l.line, '#1e6fff', 4));
+      route.stops.forEach(s => canvasPin(g, to(s.lat, s.lng), String(s.n), false, 11));
+      canvasPin(g, to(route.start.lat, route.start.lng), 'S', true, 12);
+    });
+    pdf.addImage(img, 'JPEG', M, M + 44, MW, OH);
+    pdf.setDrawColor(80); pdf.rect(M, M + 44, MW, OH);
+    pdf.setFontSize(7); pdf.text('Map data © OpenStreetMap contributors', M, M + 44 + OH + 9);
+    const items = route.stops.map(s => s.n + '.  ' + s.pc + (s.count > 1 ? '  (' + s.count + ')' : ''));
+    items.push('Back to start: ' + route.start.pc);
+    pdf.setFontSize(9.5);
+    let top = M + 44 + OH + 26, i = 0;
+    while (i < items.length) {
+      const perCol = Math.floor((PH - M - top) / 13);
+      for (let col = 0; col < 3 && i < items.length; col++)
+        for (let row = 0; row < perCol && i < items.length; row++, i++)
+          pdf.text(items[i], M + col * MW / 3, top + row * 13);
+      if (i < items.length) {
+        pdf.addPage(); top = M + 20;
+        pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11);
+        pdf.text('Route: ' + route.label + ' (continued)', M, M + 4);
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(9.5);
+      }
+    }
+    // then the legs: two across, four down on each page
+    const CW = (MW - 14) / 2, CAP = 26, MH = 135, GAP = 12;
+    const legs = route.legs;
+    for (let k = 0; k < legs.length; k++) {
+      if (k % 8 === 0) {
+        say('Making the PDF: leg maps ' + (k + 1) + ' to ' + Math.min(k + 8, legs.length) + ' of ' + legs.length + '…');
+        pdf.addPage();
+        pdf.setFont('helvetica', 'bold'); pdf.setFontSize(11);
+        pdf.text(route.label + ': leg by leg (page ' + (k / 8 + 1) + ')', M, M + 4);
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(6.5);
+        pdf.text('Map data © OpenStreetMap contributors', M, PH - M + 14);
+      }
+      const leg = legs[k], slot = k % 8, x = M + (slot % 2) * (CW + 14);
+      const y = M + 18 + Math.floor(slot / 2) * (CAP + MH + GAP);
+      pdf.setFont('helvetica', 'bold'); pdf.setFontSize(9);
+      pdf.text('Leg ' + (k + 1) + ':  ' + leg.fromPc + '  to  ' + leg.toPc, x, y + 9);
+      let more = (leg.metres / 1609.34).toFixed(1) + ' miles, about ' + Math.max(1, Math.round(leg.secs / 60)) + ' min';
+      if (leg.to === 'S') more += '  |  back to the start';
+      else if (leg.count > 1) more += '  |  ' + leg.count + ' at ' + leg.toPc;
+      pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8);
+      pdf.text(more, x, y + 20);
+      const limg = await picture(640, Math.round(640 * MH / CW), leg.line, 16, 1.5, (g, to) => {
+        canvasLine(g, to, leg.line, '#1e6fff', 5);
+        const a = leg.line[0], b = leg.line[leg.line.length - 1];
+        canvasPin(g, to(a[0], a[1]), leg.from, leg.from === 'S', 13);
+        canvasPin(g, to(b[0], b[1]), leg.to, leg.to === 'S', 13);
+      });
+      pdf.addImage(limg, 'JPEG', x, y + CAP, CW, MH);
+      pdf.setDrawColor(80); pdf.rect(x, y + CAP, CW, MH);
+    }
+    say('Making the PDF: saving…');
+    saveBlob(pdf.output('blob'), fileName('pdf'));
+    say('PDF saved: ' + fileName('pdf') + (tiles ? '' : ' (without the street map: the map tiles could not be loaded)') +
+        '. Find it in the Files app (Downloads).', !tiles);
+  } catch (e) {
+    say('Could not make the PDF: ' + e.message + '.', true);
+  }
+  setBusy(false);
+}
+
+// ------------------------------------------------------------ start up
+$('btnRoute').addEventListener('click', createRoute);
+$('btnPdf').addEventListener('click', savePdf);
+$('btnGpx').addEventListener('click', saveGpx);
+$('btnClear').addEventListener('click', () => { clearAll(); say('Cleared.'); });
+$('btnPoints').addEventListener('click', togglePoints);
+document.querySelectorAll('input[name=scope]').forEach(r => r.addEventListener('change', () => {
+  $('wardBox').hidden = document.querySelector('input[name=scope]:checked').value !== 'ward';
+}));
+$('start').value = store.get('start', '');
+const sc = store.get('scope', 'ward'), tr = store.get('travel', 'drive');
+const scEl = document.querySelector('input[name=scope][value="' + sc + '"]');
+const trEl = document.querySelector('input[name=travel][value="' + tr + '"]');
+if (scEl) scEl.checked = true;
+if (trEl) trEl.checked = true;
+$('wardBox').hidden = sc !== 'ward';
+const savedRoute = store.get('route', null);
+if (savedRoute) { route = savedRoute; wardRings = store.get('wardRings', []); drawRoute(); }
+const savedFile = store.get('file', null);
+if (savedFile && savedFile.text) useFileText(savedFile.text, savedFile.name);
+refreshButtons();
+}
+</script>
+</body>
+</html>
